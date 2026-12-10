@@ -262,16 +262,22 @@
     sticky: { looseness:0.26, foldEqFloor:0.06, foldEqChance:0.22, potOddsFoldChance:0.30,
               raiseThresholdHigh:0.66, raiseThresholdVeryHigh:0.83, raiseChanceHigh:0.20, raiseChanceVeryHigh:0.62,
               reraiseThreshold:0.80, reraiseChance:0.24, foldGateRaises:3,
-              overbetDiscount:0.35, heroCallChance:0.12 },
+              overbetDiscount:0.35, heroCallChance:0.12,
+              limpPct:70, callRaisePct:40, airCallChance:0.06 },
     loose:  { looseness:0.20, foldEqFloor:0.10, foldEqChance:0.40, potOddsFoldChance:0.50,
               raiseThresholdHigh:0.60, raiseThresholdVeryHigh:0.78, raiseChanceHigh:0.35, raiseChanceVeryHigh:0.55,
               reraiseThreshold:0.72, reraiseChance:0.32, foldGateRaises:2,
-              overbetDiscount:0.45, heroCallChance:0.08 },
+              overbetDiscount:0.45, heroCallChance:0.08,
+              limpPct:75, callRaisePct:50, airCallChance:0.12 },
     tight:  { looseness:0.02, foldEqFloor:0.24, foldEqChance:0.70, potOddsFoldChance:0.85,
               raiseThresholdHigh:0.68, raiseThresholdVeryHigh:0.86, raiseChanceHigh:0.28, raiseChanceVeryHigh:0.45,
               reraiseThreshold:0.80, reraiseChance:0.22, foldGateRaises:0,
-              overbetDiscount:0.60, heroCallChance:0.02 },
+              overbetDiscount:0.60, heroCallChance:0.02,
+              limpPct:35, callRaisePct:20, airCallChance:0.02 },
   };
+  // limpPct / callRaisePct: até que % das mãos iniciais (ordem da grade de mãos) o bot entra
+  // pagando só o blind / pagando um aumento. airCallChance: chance de pagar uma aposta de meio
+  // pote ou mais sem par nem projeto (o "pago pra ver" ocasional).
   // Sorteia um perfil por bot a cada sessão. Com 3+ adversários garante pelo menos um de cada
   // tipo; o resto é aleatório, então a composição da mesa muda de sessão para sessão.
   function rollPersonalities(nBots){
@@ -553,8 +559,61 @@
     }, 700);
   }
 
+  // Posição da mão inicial no ranking da grade de mãos (0 = melhor, 100 = pior).
+  function preflopPct(hole){
+    const r1 = Math.max(hole[0].r, hole[1].r), r2 = Math.min(hole[0].r, hole[1].r);
+    const isPair = r1===r2, suited = !isPair && hole[0].s===hole[1].s;
+    const cell = rwBuildGrid().find(c=>c.r1===r1 && c.r2===r2 && c.isPair===isPair && (isPair || (c.row<c.col)===suited));
+    return cell ? cell.pct : 100;
+  }
+
+  // Classifica a mão pós-flop do jeito que um jogador de mesa caseira pensa:
+  // 'forte' (dois pares+ usando as cartas da mão), 'par' (par que usa carta da mão),
+  // 'projeto' (flush draw ou sequência aberta, só antes do river) ou 'nada'.
+  // Par que está só na mesa não conta — 86 num board 9-9-K é "nada".
+  function botHandClass(hole, board){
+    const full = best7([...hole, ...board]);
+    const boardOnly = board.length===5 ? evaluate5(board) : null;
+    const usesHole = !boardOnly || compareEval(full, boardOnly) > 0;
+    const pocketPair = hole[0].r===hole[1].r;
+    const hitsBoard = hole.some(c=>board.some(b=>b.r===c.r));
+    if(usesHole && full.category>=2 && (pocketPair || hitsBoard || full.category>=4)) return 'forte';
+    if(pocketPair || hitsBoard) return 'par';
+    if(board.length<5){
+      const cards = [...hole, ...board];
+      const flushDraw = SUITS.some(s=> cards.filter(c=>c.s===s).length>=4 && hole.some(c=>c.s===s));
+      const ranks = new Set(cards.map(c=>c.r)); if(ranks.has(14)) ranks.add(1);
+      const holeR = new Set(hole.flatMap(c=> c.r===14 ? [14,1] : [c.r]));
+      let completing = 0;
+      for(let r=1;r<=14;r++){
+        if(ranks.has(r)) continue;
+        for(let lo=Math.max(1,r-4); lo<=Math.min(10,r); lo++){
+          let ok = true, usesH = false;
+          for(let k=lo;k<lo+5;k++){ if(k!==r && !ranks.has(k)){ ok=false; break; } if(holeR.has(k)) usesH = true; }
+          if(ok && usesH){ completing++; break; }
+        }
+      }
+      if(flushDraw || completing>=2) return 'projeto';
+    }
+    return 'nada';
+  }
+
   function botDecide(idx){
     const p = S.players[idx];
+    const P0 = STYLE_PARAMS[p.style] || STYLE_PARAMS.tight;
+    // ---- Pré-flop: entra pelo ranking da mão, não pela equity contra mãos aleatórias ----
+    // Na mesa real quase ninguém entra com lixo, e menos ainda quando alguém aumentou.
+    if(S.stage==='preflop' && S.currentBet - p.bet > 0){
+      const pct = preflopPct(p.hole);
+      if(S.currentBet <= 1){
+        if(pct > P0.limpPct) return {action:'fold', amount:0};
+      } else {
+        const rb = S.currentBet; // tamanho do aumento em blinds
+        let f = rb<=2.5 ? 1 : rb<=5 ? 0.75 : rb<=12 ? 0.5 : 0.3;
+        if(S.raisesThisStreet>=2) f *= 0.5; // 3-bet ou mais
+        if(pct > P0.callRaisePct * f) return {action:'fold', amount:0};
+      }
+    }
     const others = activeIdx().filter(i=>i!==idx).length;
     let eq = calcEquity(p.hole, S.community, others, 100);
     if(eq===null) eq = 50;
@@ -574,6 +633,14 @@
       // da aposta, e a decisão deixa de usar a folga de estilo (looseness).
       const potBefore = Math.max(1, S.pot - toCall);
       const sizeRatio = callCost / potBefore;
+      // Aposta de meio pote ou mais depois do flop: sem par nem projeto, desiste.
+      // Até o grudento larga o lixo aqui — ele é grudento com par, não com 86 sem nada.
+      if(S.stage!=='preflop' && sizeRatio >= 0.5){
+        const cls = botHandClass(p.hole, S.community);
+        if(cls==='nada' && Math.random() >= P.airCallChance) return {action:'fold', amount:0};
+        // Projeto vs aposta grande: paga só se o preço não for absurdo (até ~1 pote).
+        if(cls==='projeto' && sizeRatio > 1 && Math.random() >= P.heroCallChance) return {action:'fold', amount:0};
+      }
       if(sizeRatio > 1){
         const k = P.overbetDiscount;
         const f = Math.min(1, (sizeRatio - 1) / 3); // efeito cheio a partir de 4x o pote
