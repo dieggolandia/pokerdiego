@@ -263,21 +263,30 @@
               raiseThresholdHigh:0.66, raiseThresholdVeryHigh:0.83, raiseChanceHigh:0.20, raiseChanceVeryHigh:0.62,
               reraiseThreshold:0.80, reraiseChance:0.24, foldGateRaises:3,
               overbetDiscount:0.35, heroCallChance:0.12,
-              limpPct:70, callRaisePct:40, airCallChance:0.06 },
+              limpPct:70, callRaisePct:40, airCallChance:0.06,
+              betStrong:0.80, slowplay:0.15, betPair:0.65, semiBluff:0.25, stab:0.08, riverBluff:0.20, raiseStrong:0.30, bluffRaise:0.05 },
     loose:  { looseness:0.20, foldEqFloor:0.10, foldEqChance:0.40, potOddsFoldChance:0.50,
               raiseThresholdHigh:0.60, raiseThresholdVeryHigh:0.78, raiseChanceHigh:0.35, raiseChanceVeryHigh:0.55,
               reraiseThreshold:0.72, reraiseChance:0.32, foldGateRaises:2,
               overbetDiscount:0.45, heroCallChance:0.08,
-              limpPct:75, callRaisePct:50, airCallChance:0.12 },
+              limpPct:75, callRaisePct:50, airCallChance:0.12,
+              betStrong:0.85, slowplay:0.10, betPair:0.80, semiBluff:0.50, stab:0.20, riverBluff:0.50, raiseStrong:0.40, bluffRaise:0.15 },
     tight:  { looseness:0.02, foldEqFloor:0.24, foldEqChance:0.70, potOddsFoldChance:0.85,
               raiseThresholdHigh:0.68, raiseThresholdVeryHigh:0.86, raiseChanceHigh:0.28, raiseChanceVeryHigh:0.45,
               reraiseThreshold:0.80, reraiseChance:0.22, foldGateRaises:0,
               overbetDiscount:0.60, heroCallChance:0.02,
-              limpPct:35, callRaisePct:20, airCallChance:0.02 },
+              limpPct:35, callRaisePct:20, airCallChance:0.02,
+              betStrong:0.85, slowplay:0.10, betPair:0.55, semiBluff:0.35, stab:0.08, riverBluff:0.20, raiseStrong:0.35, bluffRaise:0.03 },
   };
   // limpPct / callRaisePct: até que % das mãos iniciais (ordem da grade de mãos) o bot entra
   // pagando só o blind / pagando um aumento. airCallChance: chance de pagar uma aposta de meio
   // pote ou mais sem par nem projeto (o "pago pra ver" ocasional).
+  // Pós-flop, quando ninguém apostou ainda (como na mesa real, quem tem jogo aposta):
+  // betStrong = chance de apostar com dois pares+ (slowplay = chance de dar check no flop com ela);
+  // betPair = apostar com qualquer par que use carta da mão; semiBluff = apostar com projeto;
+  // stab = apostar sem nada; riverBluff = blefar no river depois de errar o projeto.
+  // Diante de aposta: raiseStrong = aumentar com mão forte (mais no river);
+  // bluffRaise = aumentar no river com projeto errado.
   // Sorteia um perfil por bot a cada sessão. Com 3+ adversários garante pelo menos um de cada
   // tipo; o resto é aleatório, então a composição da mesa muda de sessão para sessão.
   function rollPersonalities(nBots){
@@ -470,7 +479,7 @@
     // ficava com o "invested" da mão em que quebrou, e esse valor voltava a ser somado no pote
     // em todo showdown seguinte, criando fichas do nada.
     S.players.forEach((p)=>{
-      p.hole=[]; p.folded=false; p.allIn=false; p.bet=0; p.invested=0;
+      p.hole=[]; p.folded=false; p.allIn=false; p.bet=0; p.invested=0; p.drew=false;
     });
     S.runout=false;
     S.community=[];
@@ -598,6 +607,12 @@
     return 'nada';
   }
 
+  // Tamanho de aposta do bot: fração do pote com uma variação de ±15%, arredondado em R$0,50.
+  function botBet(p, frac){
+    const amt = Math.max(1, roundToHalf((S.pot||2) * frac * (0.85 + Math.random()*0.3)));
+    return {action:'raise', amount: p.bet + Math.min(p.chips, amt)};
+  }
+
   function botDecide(idx){
     const p = S.players[idx];
     const P0 = STYLE_PARAMS[p.style] || STYLE_PARAMS.tight;
@@ -622,6 +637,27 @@
     const callCost = Math.min(toCall, p.chips);
     const potOdds = callCost>0 ? callCost/(S.pot+callCost) : 0;
     const P = STYLE_PARAMS[p.style] || STYLE_PARAMS.tight;
+    if(toCall<=0 && S.stage!=='preflop'){
+      // Ninguém apostou nesta rua. Na mesa real quem tem jogo aposta — par pequeno, médio,
+      // top pair — então carta de graça é rara. Sem jogo, check (com um blefe de vez em quando).
+      const cls = botHandClass(p.hole, S.community);
+      const river = S.stage==='river';
+      const r = Math.random();
+      if(cls==='forte'){
+        if(S.stage==='flop' && r < P.slowplay) return {action:'check', amount:0};
+        if(Math.random() < P.betStrong) return botBet(p, river ? 0.8 : 0.65);
+        return {action:'check', amount:0};
+      }
+      if(cls==='par'){
+        const pr = P.betPair * (others>=3 ? 0.85 : 1);
+        if(r < pr) return botBet(p, river ? 0.5 : 0.45);
+        return {action:'check', amount:0};
+      }
+      if(cls==='projeto' && r < P.semiBluff) return botBet(p, 0.5);
+      if(river && p.drew && cls==='nada' && r < P.riverBluff) return botBet(p, 0.75); // errou o projeto e blefa
+      if(cls==='nada' && Math.random() < P.stab * (others<=1 ? 2 : 1)) return botBet(p, 0.4);
+      return {action:'check', amount:0};
+    }
     if(toCall<=0){
       if(eq>P.raiseThresholdVeryHigh && Math.random()<P.raiseChanceVeryHigh) return {action:'raise', amount: p.bet+Math.min(p.chips, roundToHalf((S.pot||2)*0.9))};
       if(eq>P.raiseThresholdHigh && Math.random()<P.raiseChanceHigh) return {action:'raise', amount: p.bet+Math.min(p.chips, roundToHalf((S.pot||2)*0.55))};
@@ -633,6 +669,15 @@
       // da aposta, e a decisão deixa de usar a folga de estilo (looseness).
       const potBefore = Math.max(1, S.pot - toCall);
       const sizeRatio = callCost / potBefore;
+      // Aumento pós-flop: mão forte aumenta às vezes (mais no river), e quem errou o projeto
+      // às vezes aumenta no river como blefe.
+      if(S.stage!=='preflop' && S.raisesThisStreet<3 && p.chips>capped){
+        const clsR = botHandClass(p.hole, S.community);
+        const raiseTo = p.bet + capped + Math.min(p.chips-capped, Math.max(1, roundToHalf((S.pot+capped)*0.7)));
+        const riverMult = S.stage==='river' ? 1.3 : 1;
+        if(clsR==='forte' && sizeRatio<=1 && Math.random() < P.raiseStrong*riverMult) return {action:'raise', amount: raiseTo};
+        if(S.stage==='river' && p.drew && clsR==='nada' && sizeRatio<=0.75 && Math.random() < P.bluffRaise) return {action:'raise', amount: raiseTo};
+      }
       // Aposta de meio pote ou mais depois do flop: sem par nem projeto, desiste.
       // Até o grudento larga o lixo aqui — ele é grudento com par, não com 86 sem nada.
       if(S.stage!=='preflop' && sizeRatio >= 0.5){
@@ -663,7 +708,7 @@
     S.currentBet=0; S.raisesThisStreet=0;
     if(S.stage==='preflop'){ S.deck.pop(); S.community.push(S.deck.pop(),S.deck.pop(),S.deck.pop()); S.stage='flop'; log('— Flop: '+S.community.map(c=>rlabel(c.r)+SYM[c.s]).join(' ')); }
     else if(S.stage==='flop'){ S.deck.pop(); S.community.push(S.deck.pop()); S.stage='turn'; log('— Turn: '+rlabel(S.community[3].r)+SYM[S.community[3].s]); }
-    else if(S.stage==='turn'){ S.deck.pop(); S.community.push(S.deck.pop()); S.stage='river'; log('— River: '+rlabel(S.community[4].r)+SYM[S.community[4].s]); }
+    else if(S.stage==='turn'){ activeIdx().forEach(i=>{ const q=S.players[i]; q.drew = !q.isHuman && botHandClass(q.hole, S.community)==='projeto'; }); S.deck.pop(); S.community.push(S.deck.pop()); S.stage='river'; log('— River: '+rlabel(S.community[4].r)+SYM[S.community[4].s]); }
     else if(S.stage==='river'){ doShowdown(); return; }
     const toAct = activeIdx().filter(i=>!S.players[i].allIn);
     if(toAct.length<=1){
