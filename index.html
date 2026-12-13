@@ -264,19 +264,22 @@
               reraiseThreshold:0.80, reraiseChance:0.24, foldGateRaises:3,
               overbetDiscount:0.35, heroCallChance:0.12,
               limpPct:70, callRaisePct:40, airCallChance:0.06,
-              betStrong:0.80, slowplay:0.15, betPair:0.65, semiBluff:0.25, stab:0.08, riverBluff:0.20, raiseStrong:0.30, bluffRaise:0.05 },
+              betStrong:0.80, slowplay:0.15, betPair:0.65, semiBluff:0.25, stab:0.08, riverBluff:0.20, raiseStrong:0.30, bluffRaise:0.05,
+              openMult:0.80, isoPct:6, threeBetPct:3, fourBetPct:1.5 },
     loose:  { looseness:0.20, foldEqFloor:0.10, foldEqChance:0.40, potOddsFoldChance:0.50,
               raiseThresholdHigh:0.60, raiseThresholdVeryHigh:0.78, raiseChanceHigh:0.35, raiseChanceVeryHigh:0.55,
               reraiseThreshold:0.72, reraiseChance:0.32, foldGateRaises:2,
               overbetDiscount:0.45, heroCallChance:0.08,
               limpPct:75, callRaisePct:50, airCallChance:0.12,
-              betStrong:0.85, slowplay:0.10, betPair:0.80, semiBluff:0.50, stab:0.20, riverBluff:0.50, raiseStrong:0.40, bluffRaise:0.15 },
+              betStrong:0.85, slowplay:0.10, betPair:0.80, semiBluff:0.50, stab:0.20, riverBluff:0.50, raiseStrong:0.40, bluffRaise:0.15,
+              openMult:1.30, isoPct:12, threeBetPct:6, fourBetPct:2.5 },
     tight:  { looseness:0.02, foldEqFloor:0.24, foldEqChance:0.70, potOddsFoldChance:0.85,
               raiseThresholdHigh:0.68, raiseThresholdVeryHigh:0.86, raiseChanceHigh:0.28, raiseChanceVeryHigh:0.45,
               reraiseThreshold:0.80, reraiseChance:0.22, foldGateRaises:0,
               overbetDiscount:0.60, heroCallChance:0.02,
               limpPct:35, callRaisePct:20, airCallChance:0.02,
-              betStrong:0.85, slowplay:0.10, betPair:0.55, semiBluff:0.35, stab:0.08, riverBluff:0.20, raiseStrong:0.35, bluffRaise:0.03 },
+              betStrong:0.85, slowplay:0.10, betPair:0.55, semiBluff:0.35, stab:0.08, riverBluff:0.20, raiseStrong:0.35, bluffRaise:0.03,
+              openMult:0.85, isoPct:8, threeBetPct:4, fourBetPct:1.5 },
   };
   // limpPct / callRaisePct: até que % das mãos iniciais (ordem da grade de mãos) o bot entra
   // pagando só o blind / pagando um aumento. airCallChance: chance de pagar uma aposta de meio
@@ -287,6 +290,9 @@
   // stab = apostar sem nada; riverBluff = blefar no river depois de errar o projeto.
   // Diante de aposta: raiseStrong = aumentar com mão forte (mais no river);
   // bluffRaise = aumentar no river com projeto errado.
+  // Pré-flop: openMult multiplica o range de abertura de cada posição (o solto abre bem mais largo,
+  // o grudento prefere entrar pagando); isoPct = % de mãos com que o BB aumenta quando só entraram
+  // limpers; threeBetPct / fourBetPct = % de mãos com que o bot responde a um aumento / a um 3-bet.
   // Sorteia um perfil por bot a cada sessão. Com 3+ adversários garante pelo menos um de cada
   // tipo; o resto é aleatório, então a composição da mesa muda de sessão para sessão.
   function rollPersonalities(nBots){
@@ -479,7 +485,7 @@
     // ficava com o "invested" da mão em que quebrou, e esse valor voltava a ser somado no pote
     // em todo showdown seguinte, criando fichas do nada.
     S.players.forEach((p)=>{
-      p.hole=[]; p.folded=false; p.allIn=false; p.bet=0; p.invested=0; p.drew=false;
+      p.hole=[]; p.folded=false; p.allIn=false; p.bet=0; p.invested=0; p.drew=false; p.acted=false;
     });
     S.runout=false;
     S.community=[];
@@ -613,6 +619,30 @@
     return {action:'raise', amount: p.bet + Math.min(p.chips, amt)};
   }
 
+  // Range de abertura (% das mãos) por posição, o mesmo da grade de mãos.
+  const OPEN_PCT = {'UTG':10,'UTG+1':12,'MP':15,'LJ':17,'HJ':19,'CO':25,'BTN':40,'SB':32,'BTN/SB':80};
+  function pick(arr){ return arr[Math.floor(Math.random()*arr.length)]; }
+
+  // Pré-flop como na mesa real: quem tem mão boa aumenta (2, 3 ou 5 blinds, +1 por limper),
+  // o botão e o CO tentam roubar os blinds, e mão premium responde a aumento com 3-bet.
+  function botPreflop(p, idx, P){
+    const pct = preflopPct(p.hole);
+    const pos = positionName(idx);
+    const toCall = S.currentBet - p.bet;
+    const maxTo = p.bet + p.chips;
+    const raise = to => ({action:'raise', amount: Math.min(maxTo, Math.max(S.currentBet+1, roundToHalf(to)))});
+    if(S.raisesThisStreet===0){
+      const limpers = activeIdx().filter(i=>i!==idx && S.players[i].acted && S.players[i].bet>0).length;
+      const openTh = pos==='BB' ? P.isoPct : (OPEN_PCT[pos]||20) * P.openMult;
+      if(pct <= openTh) return raise(pick([2,3,3,5]) + limpers);
+      return toCall<=0 ? {action:'check', amount:0} : {action:'call', amount:0};
+    }
+    const callers = activeIdx().filter(i=>i!==idx && S.players[i].bet===S.currentBet).length - 1;
+    if(S.raisesThisStreet===1 && pct <= P.threeBetPct) return raise(S.currentBet*3 + Math.max(0,callers)*S.currentBet);
+    if(S.raisesThisStreet>=2 && S.raisesThisStreet<4 && pct <= P.fourBetPct) return raise(S.currentBet*2.5);
+    return {action:'call', amount:0};
+  }
+
   function botDecide(idx){
     const p = S.players[idx];
     const P0 = STYLE_PARAMS[p.style] || STYLE_PARAMS.tight;
@@ -629,6 +659,7 @@
         if(pct > P0.callRaisePct * f) return {action:'fold', amount:0};
       }
     }
+    if(S.stage==='preflop') return botPreflop(p, idx, P0);
     const others = activeIdx().filter(i=>i!==idx).length;
     let eq = calcEquity(p.hole, S.community, others, 100);
     if(eq===null) eq = 50;
